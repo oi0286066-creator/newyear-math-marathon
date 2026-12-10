@@ -26,7 +26,7 @@ const SUPABASE_URL = "https://zaigbwxjmcifiddkljbw.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_tj83LRs-DBF47VPSydFZYw_uPx2m2o5";
 const configured = SUPABASE_URL.startsWith("https://") && !SUPABASE_ANON_KEY.startsWith("ВСТАВЬТЕ");
 const db = configured ? window.supabase.createClient(SUPABASE_URL,SUPABASE_ANON_KEY) : null;
-let me=null, profile=null, students=[], records=[], teachers=[], page='dashboard', realtime=null;
+let me=null, profile=null, students=[], records=[], teachers=[], leaderboard=[], page='dashboard', realtime=null;
 const events=[['Посещение занятия',1],['Домашнее задание выполнено',2],['ДЗ полностью и без ошибок',3],['Активность на занятии',1],['Задача недели',3],['Бонус-задание',3],['Догнать после болезни',2],['Мини-тест — декабрь',null],['Мини-тест — январь',null]];
 function esc(x){return String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function notify(t){let e=document.querySelector('.toast');e.textContent=t;e.style.display='block';setTimeout(()=>e.style.display='none',2600)}
@@ -42,11 +42,19 @@ let {data:{session}}=await db.auth.getSession();if(!session){loginView();return}
 let {data:p,error}=await db.from('profiles').select('id,full_name,role,active').eq('id',me.id).single();
 if(error||!p||!p.active){await db.auth.signOut();notify('Учетная запись не активирована. Обратитесь к администратору.');loginView();return}profile=p;
 await loadData();if(profile.role==='admin')await loadTeachers();render();subscribe()}
-async function loadData(){let q=db.from('students').select('id,full_name,class_name,teacher_id,profiles!students_teacher_id_fkey(full_name),point_entries(id,points,event_name,entry_date,note,created_at,cancelled_at,created_by)').order('full_name');
-if(profile.role==='student')q=q.eq('profile_id',me.id);
-if(profile.role==='teacher')q=q.eq('teacher_id',me.id);
-let {data,error}=await q;if(error){notify(error.message);return}students=data||[];
-records=students.flatMap(s=>(s.point_entries||[]).map(r=>({...r,student_id:s.id,student_name:s.full_name,teacher_name:s.profiles?.full_name||'—'}))).sort((a,b)=>b.created_at.localeCompare(a.created_at))}
+async function loadData(){
+ let q=db.from('students').select('id,profile_id,full_name,class_name,teacher_id,profiles!students_teacher_id_fkey(full_name),point_entries(id,points,event_name,entry_date,note,created_at,cancelled_at,created_by)').order('full_name');
+ if(profile.role==='student')q=q.eq('profile_id',me.id);
+ if(profile.role==='teacher')q=q.eq('teacher_id',me.id);
+ let {data,error}=await q;if(error){notify(error.message);return}students=data||[];
+ records=students.flatMap(s=>(s.point_entries||[]).map(r=>({...r,student_id:s.id,student_name:s.full_name,teacher_name:s.profiles?.full_name||'—'}))).sort((a,b)=>b.created_at.localeCompare(a.created_at));
+ leaderboard=[];
+ if(profile.role==='student'){
+   let {data:rating,error:ratingError}=await db.rpc('student_group_rating');
+   if(ratingError){notify('Не удалось загрузить рейтинг группы: '+ratingError.message);return}
+   leaderboard=rating||[];
+ }
+}
 async function loadTeachers(){let {data,error}=await db.from('profiles').select('id,full_name').eq('role','teacher').eq('active',true).order('full_name');if(error){notify('Не удалось загрузить преподавателей: '+error.message);return}teachers=data||[]}
 function subscribe(){if(realtime)db.removeChannel(realtime);realtime=db.channel('marathon-live').on('postgres_changes',{event:'*',schema:'public',table:'point_entries'},()=>refresh()).on('postgres_changes',{event:'*',schema:'public',table:'students'},()=>refresh()).subscribe()}
 async function refresh(){await loadData();if(profile.role==='admin')await loadTeachers();render()}
@@ -57,7 +65,14 @@ return `<section class="hero"><div class="eyebrow">ЛИЧНЫЙ РЕЗУЛЬТА
 function historyTable(rows,admin=false){return `<div class="tablewrap"><table><thead><tr><th>ДАТА</th>${profile.role!=='student'?'<th>УЧЕНИК</th>':''}<th>ОСНОВАНИЕ</th><th>БАЛЛЫ</th><th>КОММЕНТАРИЙ</th>${admin?'<th></th>':''}</tr></thead><tbody>${rows.map(r=>`<tr><td>${esc(r.entry_date)}</td>${profile.role!=='student'?`<td>${esc(r.student_name)}</td>`:''}<td>${esc(r.event_name)}</td><td><b>${r.cancelled_at?'Отменено':'+'+r.points}</b></td><td>${esc(r.note||'—')}</td>${admin?`<td><button class="link" onclick="cancelEntry('${r.id}')">Отменить</button></td>`:''}</tr>`).join('')||`<tr><td colspan="6" class="empty">Начислений пока нет.</td></tr>`}</tbody></table></div>`}
 function studentHome(){let s=students[0];if(!s)return heading('Мой прогресс','Профиль ученика не найден');let logs=(s.point_entries||[]).filter(r=>!r.cancelled_at).sort((a,b)=>b.created_at.localeCompare(a.created_at)).slice(0,5);
 return heading('Мой прогресс',`Личный кабинет · ${esc(s.class_name||'')}`)+hero(s)+`<div class="cards">${stat('Набрано баллов',pts(s),'За весь марафон')}${stat('Место в рейтинге',rankOf(s.id),'Общий рейтинг')}${stat('Записей в истории',logs.length,'Последние начисления')}${stat('Уровень',level(pts(s))[1],'Текущая награда')}</div><section class="panel"><h3>Последние начисления</h3>${historyTable(logs.map(r=>({...r,student_name:s.full_name})))}</section>`}
-function rankOf(id){let sorted=[...students].sort((a,b)=>pts(b)-pts(a));return sorted.findIndex(s=>s.id===id)+1}
+function rankOf(id){
+ let sorted=profile.role==='student'
+   ? [...leaderboard].sort((a,b)=>Number(b.total_points)-Number(a.total_points))
+   : [...students].sort((a,b)=>pts(b)-pts(a));
+ return profile.role==='student'
+   ? sorted.findIndex(s=>s.student_id===id)+1
+   : sorted.findIndex(s=>s.id===id)+1
+}
 function teacherHome(){return heading('Мои ученики','Результаты учеников, закреплённых за вами')+`<div class="cards">${stat('Мои ученики',students.length,'В вашей группе')}${stat('Всего баллов',students.reduce((a,s)=>a+pts(s),0),'Сумма результатов')}${stat('Начислений',records.length,'В журнале')}${stat('Средний балл',students.length?Math.round(students.reduce((a,s)=>a+pts(s),0)/students.length):0,'На одного ученика')}</div><section class="panel"><h3>Участники</h3>${studentsTable(false)}</section>`}
 function adminHome(){return heading('Обзор марафона','Общая статистика платформы')+`<div class="cards">${stat('Участники',students.length,'Всего учеников')}${stat('Преподаватели',new Set(students.map(s=>s.teacher_id)).size,'Работающие с группами')}${stat('Начислено баллов',students.reduce((a,s)=>a+pts(s),0),'По активным операциям')}${stat('Операции',records.length,'История начислений')}</div><section class="panel"><div class="ph"><h3>Текущий рейтинг</h3><button class="btn soft" onclick="go('rating')">Весь рейтинг</button></div>${ratingTable()}</section>`}
 function studentsTable(admin){return `<div class="tablewrap"><table><thead><tr><th>УЧЕНИК</th><th>КЛАСС</th><th>ПРЕПОДАВАТЕЛЬ</th><th>БАЛЛЫ</th></tr></thead><tbody>${students.map(s=>`<tr><td>${esc(s.full_name)}</td><td>${esc(s.class_name||'—')}</td><td>${esc(s.profiles?.full_name||'—')}</td><td><b>${pts(s)}</b></td></tr>`).join('')||'<tr><td colspan="4" class="empty">Учеников пока нет.</td></tr>'}</tbody></table></div>`}
@@ -68,8 +83,15 @@ async function createAccount(form,role){const f=new FormData(form);const body={e
 function awardPage(){return heading('Начислить баллы','Выберите ученика и основание начисления')+`<section class="panel"><form id="awardForm" class="formgrid"><div class="fg full"><label>УЧЕНИК</label><select name="student" required>${students.map(s=>`<option value="${s.id}">${esc(s.full_name)} · ${esc(s.class_name||'')}</option>`).join('')}</select></div><div class="fg full"><label>ОСНОВАНИЕ</label><select name="event" id="event" onchange="togglePoints()">${events.map((e,i)=>`<option value="${i}">${e[0]} · ${e[1]===null?'до 5 баллов':'+'+e[1]}</option>`).join('')}</select></div><div class="fg" id="customWrap" style="display:none"><label>БАЛЛЫ (0–5)</label><input class="field" name="points" type="number" min="0" max="5" value="5"></div><div class="fg"><label>ДАТА</label><input class="field" name="date" type="date" value="${dateNow()}" required></div><div class="fg full"><label>КОММЕНТАРИЙ</label><input class="field" name="note" maxlength="300" placeholder="Необязательно"></div><div class="full"><button class="btn" type="submit">Сохранить начисление</button></div></form><div class="notice">«ДЗ полностью и без ошибок» — 3 балла суммарно. «Догнать после болезни» заменяет балл за посещение пропущенного занятия.</div></section><section class="panel"><h3>Шкала начисления</h3>${events.map(e=>`<div class="prize"><span>${e[0]}</span><b>${e[1]===null?'до 5 баллов':'+'+e[1]}</b></div>`).join('')}</section>`}
 function togglePoints(){document.getElementById('customWrap').style.display=events[+document.getElementById('event').value][1]===null?'block':'none'}
 function historyPage(){let rows=records;if(profile.role==='student')rows=records.filter(r=>r.student_id===students[0]?.id);return heading(profile.role==='student'?'Мои баллы':'История начислений','Журнал операций')+`<section class="panel"><h3>Все операции</h3>${historyTable(rows,profile.role==='admin')}</section>`}
-function ratingTable(){let a=[...students].sort((x,y)=>pts(y)-pts(x));return `<div class="tablewrap"><table><thead><tr><th>МЕСТО</th><th>УЧЕНИК</th><th>КЛАСС</th><th>БАЛЛЫ</th><th>УРОВЕНЬ</th></tr></thead><tbody>${a.map((s,i)=>`<tr><td>${i+1}</td><td>${esc(s.full_name)}</td><td>${esc(s.class_name||'—')}</td><td><b>${pts(s)}</b></td><td>${level(pts(s))[0]} ${level(pts(s))[1]}</td></tr>`).join('')||'<tr><td colspan="5" class="empty">Рейтинг пока пуст.</td></tr>'}</tbody></table></div>`}
-function ratingPage(){return heading('Рейтинг марафона','Общий рейтинг участников по количеству баллов')+`<section class="panel"><h3>Таблица лидеров</h3>${ratingTable()}</section>`}
+function ratingTable(){
+ if(profile.role==='student'){
+   let a=[...leaderboard].sort((x,y)=>Number(y.total_points)-Number(x.total_points));
+   return `<div class="tablewrap"><table><thead><tr><th>МЕСТО</th><th>УЧЕНИК</th><th>КЛАСС</th><th>БАЛЛЫ</th><th>УРОВЕНЬ</th></tr></thead><tbody>${a.map((s,i)=>{let p=Number(s.total_points)||0;return `<tr><td>${i+1}</td><td>${esc(s.full_name)}</td><td>${esc(s.class_name||'—')}</td><td><b>${p}</b></td><td>${level(p)[0]} ${level(p)[1]}</td></tr>`}).join('')||'<tr><td colspan="5" class="empty">В вашей группе пока нет участников рейтинга.</td></tr>'}</tbody></table></div>`
+ }
+ let a=[...students].sort((x,y)=>pts(y)-pts(x));
+ return `<div class="tablewrap"><table><thead><tr><th>МЕСТО</th><th>УЧЕНИК</th><th>КЛАСС</th><th>БАЛЛЫ</th><th>УРОВЕНЬ</th></tr></thead><tbody>${a.map((s,i)=>`<tr><td>${i+1}</td><td>${esc(s.full_name)}</td><td>${esc(s.class_name||'—')}</td><td><b>${pts(s)}</b></td><td>${level(pts(s))[0]} ${level(pts(s))[1]}</td></tr>`).join('')||'<tr><td colspan="5" class="empty">Рейтинг пока пуст.</td></tr>'}</tbody></table></div>`
+}
+function ratingPage(){let title=profile.role==='student'?'Рейтинг моей группы':profile.role==='teacher'?'Рейтинг моих учеников':'Общий рейтинг марафона';let subtitle=profile.role==='student'?'Результаты учеников вашего преподавателя':profile.role==='teacher'?'Результаты учеников, закреплённых за вами':'Общий рейтинг участников по количеству баллов';return heading(title,subtitle)+`<section class="panel"><h3>Таблица лидеров</h3>${ratingTable()}</section>`}
 function render(){let content=profile.role==='student'?(page==='history'?historyPage():page==='rating'?ratingPage():studentHome()):profile.role==='teacher'?(page==='award'?awardPage():page==='history'?historyPage():page==='rating'?ratingPage():teacherHome()):(page==='students'?studentsPage():page==='accounts'?accountsPage():page==='award'?awardPage():page==='history'?historyPage():page==='rating'?ratingPage():adminHome());
 document.getElementById('avatar').textContent=(profile.full_name||'М').slice(0,1).toUpperCase();document.getElementById('app').innerHTML=`<div class="layout">${nav()}<main>${content}<div class="foot">НОВОГОДНИЙ МАРАФОН · Данные хранятся в защищённой облачной базе</div></main></div>`;
 if(document.getElementById('awardForm'))document.getElementById('awardForm').onsubmit=saveAward;if(document.getElementById('teacherForm'))document.getElementById('teacherForm').onsubmit=e=>{e.preventDefault();createAccount(e.target,'teacher')};if(document.getElementById('studentForm'))document.getElementById('studentForm').onsubmit=e=>{e.preventDefault();createAccount(e.target,'student')}}
